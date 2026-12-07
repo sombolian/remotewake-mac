@@ -1,0 +1,215 @@
+#!/bin/bash
+# RemoteWake background service.
+#
+# Keeps a MacBook reachable for Chrome Remote Desktop with the lid closed, and wakes
+# it fully (display on) when a session connects:
+#   - A sleeping Mac drops off Chrome Remote Desktop's list, so instead of deep sleep
+#     RemoteWake keeps it in a light idle (display off) while it's on the charger, or on
+#     battery above a floor (30% by default). Below the floor it sleeps normally.
+#   - When a session connects, the display wakes and the Mac stays awake until 45 s
+#     after you disconnect.
+#   - With the lid closed or during a session, Low Power Mode is on for battery.
+#   - LidAwake (github.com/sombolian/lidawake-mac) is respected: what LidAwake wants
+#     awake stays awake.
+#
+# Runs as root from /Library/LaunchDaemons/io.github.sombolian.remotewake.plist.
+# Source it with REMOTEWAKE_LIB=1 to load the functions without starting the loop (tests).
+
+VERSION=1.1.0
+
+# --- Settings (change them with `remotewake set NAME VALUE`) -------------------
+REACHABLE_ON_CHARGER=1      # stay reachable while plugged in
+REACHABLE_ON_BATTERY=1      # stay reachable on battery...
+REACHABLE_MIN_BATTERY=30    # ...down to this %; below it the Mac sleeps normally
+LOW_POWER_WHEN_CLOSED=1     # Low Power Mode on battery while the lid is closed or in a session
+GRACE=45                    # seconds after a session ends before it counts as over
+MIN_BATTERY=10              # below this % on battery, not even a session holds the Mac awake
+UDP_THRESHOLD=3             # the host idles with 1 UDP socket; a session opens about 7
+POLL=2                      # seconds between checks
+SETTINGS="GRACE MIN_BATTERY UDP_THRESHOLD POLL REACHABLE_ON_CHARGER REACHABLE_ON_BATTERY REACHABLE_MIN_BATTERY LOW_POWER_WHEN_CLOSED"
+
+CONF=${CONF:-/usr/local/etc/remotewake.conf}
+LOG=${LOG:-/var/log/remotewake.log}
+LPM_MARK=${LPM_MARK:-/var/db/remotewake.lowpower}   # markers in /var/db survive a reboot
+OWN_MARK=${OWN_MARK:-/var/db/remotewake.sleepdisabled}
+HOST_PROCESS=${HOST_PROCESS:-remoting_me2me_host}
+
+log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
+
+# The config file holds NAME=number lines. Only known names and plain numbers are read.
+load_settings() {
+  [ -r "$CONF" ] || return 0
+  local name value
+  while IFS='=' read -r name value; do
+    name=$(echo "$name" | tr -d ' '); value=$(echo "$value" | tr -d ' ')
+    case " $SETTINGS " in *" $name "*) ;; *) continue ;; esac
+    [[ "$value" =~ ^[0-9]+$ ]] && printf -v "$name" '%s' "$value"
+  done < "$CONF"
+}
+
+# --- What is going on --------------------------------------------------------
+
+# A remote session is live when the Chrome Remote Desktop host opens its
+# video/input connections (several UDP sockets on top of its one signaling socket).
+session_active() {
+  local pid n
+  for pid in $(pgrep -x "$HOST_PROCESS"); do
+    n=$(lsof -nP -a -p "$pid" -i UDP 2>/dev/null | tail -n +2 | wc -l)
+    [ "$n" -ge "$UDP_THRESHOLD" ] && return 0
+  done
+  return 1
+}
+
+lid_closed() { ioreg -r -k AppleClamshellState -d 1 | grep -q '"AppleClamshellState" = Yes'; }
+
+on_battery() { pmset -g ps | grep -q "Battery Power"; }
+
+battery_pct() { pmset -g ps | grep -Eo '[0-9]+%' | head -1 | tr -d %; }
+
+battery_low() {
+  on_battery || return 1
+  local pct; pct=$(battery_pct)
+  [ -n "$pct" ] && [ "$pct" -lt "$MIN_BATTERY" ]
+}
+
+sleep_disabled() { pmset -g | awk '/SleepDisabled/{print $2}' | grep -q 1; }
+
+battery_lpm_on() {
+  pmset -g custom | awk '/^Battery Power/{b=1} /^AC Power/{b=0} b && /lowpowermode/{print $2}' | grep -q 1
+}
+
+# LidAwake writes its state to a status file in the home folder of the user at the screen.
+lidawake_status_file() {
+  if [ -n "${LIDAWAKE_STATUS:-}" ]; then echo "$LIDAWAKE_STATUS"; return; fi
+  local user home
+  user=$(stat -f %Su /dev/console 2>/dev/null)
+  [ -n "$user" ] && [ "$user" != root ] || return 1
+  home=$(dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null | awk '{print $2}')
+  [ -n "$home" ] && echo "$home/Library/Application Support/LidAwake-Control/status"
+}
+
+# True when LidAwake is running and wants the Mac awake with the lid closed:
+# it is on, or it is armed while a tracked agent job is running.
+lidawake_wants_awake() {
+  local f pid state
+  f=$(lidawake_status_file) || return 1
+  [ -r "$f" ] || return 1
+  pid=$(sed -n 1p "$f")
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
+  state=$(sed -n 3p "$f")
+  case "$state" in
+    "LidAwake is on"*) return 0 ;;
+    "LidAwake is armed"*) grep -q "· Running" "$f" && return 0 ;;
+  esac
+  return 1
+}
+
+# Why the Mac should stay reachable right now (prints the reason), if it should.
+reachable_reason() {
+  if on_battery; then
+    local pct; pct=$(battery_pct)
+    [ "$REACHABLE_ON_BATTERY" = 1 ] && [ -n "$pct" ] && [ "$pct" -ge "$REACHABLE_MIN_BATTERY" ] \
+      && echo "on battery, $pct%"
+  else
+    [ "$REACHABLE_ON_CHARGER" = 1 ] && echo "on charger"
+  fi
+}
+
+# --- Actions -----------------------------------------------------------------
+
+awake=0      # a session is being held awake right now
+holder=""; last_seen=0
+
+# RemoteWake only ever switches lid sleep back on if it switched it off itself.
+take_sleep() { pmset -a disablesleep 1; touch "$OWN_MARK"; log "lid sleep off: $1"; }
+owns_sleep() { [ -e "$OWN_MARK" ]; }
+
+release_sleep() {
+  owns_sleep || return 0
+  if lidawake_wants_awake && ! battery_low; then return 0; fi
+  pmset -a disablesleep 0                 # lid closed -> the Mac sleeps
+  rm -f "$OWN_MARK"
+  log "lid sleep on: $1"
+}
+
+# Low Power Mode: only the battery setting changes, so it applies only while unplugged.
+# The marker remembers that RemoteWake turned it on, so only that gets switched back.
+lowpower_on() {
+  [ -e "$LPM_MARK" ] && return 0
+  if ! battery_lpm_on; then pmset -b lowpowermode 1 && touch "$LPM_MARK" && log "Low Power Mode on (battery)"; fi
+}
+
+lowpower_restore() {
+  [ -e "$LPM_MARK" ] || return 0
+  pmset -b lowpowermode 0; rm -f "$LPM_MARK"; log "Low Power Mode back off"
+}
+
+go_awake() {
+  log "session started: waking the display"
+  caffeinate -dis -w $$ & holder=$!       # no idle, display or system sleep while connected;
+                                          # -w: quits by itself if this service stops
+  caffeinate -u -t 5 &                    # user activity: dark wake -> full wake, display on
+  awake=1
+}
+
+end_session() {
+  log "session ended"
+  [ -n "$holder" ] && kill "$holder" 2>/dev/null; holder=""
+  awake=0
+}
+
+tick() {
+  local now reason; now=$(date +%s)
+
+  # 1. Remote sessions
+  if session_active; then
+    last_seen=$now
+    if [ "$awake" = 0 ]; then
+      battery_low || go_awake
+    elif battery_low; then
+      log "battery below $MIN_BATTERY%"; end_session
+    else
+      caffeinate -u -t 2 &                # keep the display on during the session
+    fi
+  elif [ "$awake" = 1 ] && [ $((now - last_seen)) -ge "$GRACE" ]; then
+    end_session
+  fi
+
+  # 2. Lid sleep: off while there's a reason to stay reachable, on otherwise
+  if [ "$awake" = 1 ]; then reason="remote session"; else reason=$(reachable_reason); fi
+  if [ -n "$reason" ]; then
+    sleep_disabled || take_sleep "$reason"
+  elif on_battery; then
+    release_sleep "battery below $REACHABLE_MIN_BATTERY%, sleeping normally"
+  else
+    release_sleep "nothing to stay awake for"
+  fi
+
+  # 3. Low Power Mode for battery while closed or in a session
+  if [ "$LOW_POWER_WHEN_CLOSED" = 1 ] && { [ "$awake" = 1 ] || lid_closed; }; then
+    lowpower_on
+  else
+    lowpower_restore
+  fi
+}
+
+# Stopping the service (uninstall) puts back everything it changed.
+cleanup() {
+  [ "$awake" = 1 ] && end_session
+  release_sleep "RemoteWake stopped"
+  lowpower_restore
+  exit 0
+}
+
+load_settings
+[ "${REMOTEWAKE_LIB:-}" = 1 ] && return 0
+
+# --- Main loop ---------------------------------------------------------------
+trap cleanup TERM INT
+log "started $VERSION"
+sleep_disabled || rm -f "$OWN_MARK"     # someone already switched lid sleep back on
+
+while true; do
+  tick
+  sleep "$POLL"
+done

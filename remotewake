@@ -1,0 +1,91 @@
+#!/bin/bash
+# remotewake: check on the RemoteWake service, change its settings, read its log, or remove it.
+set -uo pipefail
+
+LABEL=io.github.sombolian.remotewake
+PLIST=/Library/LaunchDaemons/$LABEL.plist
+DAEMON=/usr/local/libexec/remotewake-daemon
+CONF=/usr/local/etc/remotewake.conf
+LOG=/var/log/remotewake.log
+USAGE="Usage: remotewake [status | settings | set NAME VALUE | log [lines] | version | uninstall]"
+
+say() { printf '%s\n' "$*"; }
+
+# Current value of a setting: the config file wins over the default in the service.
+setting() {
+  local v=""
+  [ -r "$CONF" ] && v=$(sed -n "s/^ *$1 *= *\([0-9]*\) *$/\1/p" "$CONF" | tail -1)
+  [ -n "$v" ] || v=$(sed -n "s/^$1=\([0-9]*\).*/\1/p" "$DAEMON" | head -1)
+  echo "$v"
+}
+
+restart_service() {
+  # Restart only the process: launchd starts it again right away, and stopping it the
+  # normal way would let a closed Mac fall asleep in the middle of a remote session.
+  sudo pkill -9 -f "$DAEMON" 2>/dev/null || true
+}
+
+status() {
+  if [ ! -e "$PLIST" ]; then say "RemoteWake is not installed."; exit 1; fi
+  if pgrep -f "$DAEMON" >/dev/null; then say "RemoteWake is running."; else say "RemoteWake is installed but not running."; fi
+
+  local host n=0
+  host=$(pgrep -x remoting_me2me_host | head -1)
+  if [ -z "$host" ]; then
+    say "Chrome Remote Desktop host: not running (turn on remote access at remotedesktop.google.com/access)."
+  else
+    n=$(lsof -nP -a -p "$host" -i UDP 2>/dev/null | tail -n +2 | wc -l | tr -d ' ')
+    if [ "$n" -ge "$(setting UDP_THRESHOLD)" ]; then say "Remote session: connected"; else say "Remote session: none"; fi
+  fi
+
+  pmset -g | awk '/SleepDisabled/{print "Reachable with the lid closed: " ($2==1 ? "yes" : "no, the Mac sleeps when closed")}'
+  pmset -g custom | awk '/^Battery Power/{b=1} /^AC Power/{b=0} b && /lowpowermode/{print "Low Power Mode on battery: " ($2==1 ? "on" : "off")}'
+  if [ -r "$LOG" ]; then say ""; say "Last events:"; tail -5 "$LOG" | sed 's/^/  /'; fi
+}
+
+settings() {
+  say "REACHABLE_ON_CHARGER   $(setting REACHABLE_ON_CHARGER)    stay reachable while plugged in (1 = yes, 0 = no)"
+  say "REACHABLE_ON_BATTERY   $(setting REACHABLE_ON_BATTERY)    stay reachable on battery (1 = yes, 0 = no)"
+  say "REACHABLE_MIN_BATTERY  $(setting REACHABLE_MIN_BATTERY)   on battery, sleep normally below this %"
+  say "LOW_POWER_WHEN_CLOSED  $(setting LOW_POWER_WHEN_CLOSED)    Low Power Mode on battery while closed or in a session"
+  say "GRACE                  $(setting GRACE)   seconds after a session before it counts as over"
+  say "MIN_BATTERY            $(setting MIN_BATTERY)   below this %, not even a session keeps the Mac awake"
+  say "UDP_THRESHOLD          $(setting UDP_THRESHOLD)    network connections that count as a live session"
+  say "POLL                   $(setting POLL)    seconds between checks"
+}
+
+set_setting() {
+  local name=${1:-} value=${2:-}
+  if [ -z "$(setting "$name")" ] || ! [[ "$value" =~ ^[0-9]+$ ]]; then
+    say "Usage: remotewake set NAME VALUE   (VALUE is a whole number; see remotewake settings)"; exit 2
+  fi
+  sudo mkdir -p "$(dirname "$CONF")"
+  local tmp; tmp=$(mktemp)
+  { [ -r "$CONF" ] && grep -v "^ *$name *=" "$CONF"; echo "$name=$value"; } > "$tmp"
+  sudo install -m 644 -o root -g wheel "$tmp" "$CONF"; rm -f "$tmp"
+  restart_service
+  say "$name is now $value."
+}
+
+uninstall() {
+  say "Removing RemoteWake (your password may be needed)…"
+  # Stopping the service puts back the settings it changed.
+  sudo launchctl bootout system "$PLIST" 2>/dev/null || true
+  sleep 1
+  if [ -e /var/db/remotewake.sleepdisabled ]; then sudo pmset -a disablesleep 0; fi
+  if [ -e /var/db/remotewake.lowpower ]; then sudo pmset -b lowpowermode 0; fi
+  sudo rm -f "$PLIST" "$DAEMON" "$CONF" /var/db/remotewake.sleepdisabled /var/db/remotewake.lowpower "$LOG"
+  sudo rm -f /usr/local/bin/remotewake
+  say "RemoteWake removed."
+}
+
+case "${1:-status}" in
+  status)    status ;;
+  settings)  settings ;;
+  set)       set_setting "${2:-}" "${3:-}" ;;
+  log)       tail -n "${2:-30}" "$LOG" ;;
+  uninstall) uninstall ;;
+  version)   sed -n 's/^VERSION=//p' "$DAEMON" ;;
+  -h|--help|help) say "$USAGE" ;;
+  *) say "Unknown command: $1"; say "$USAGE"; exit 2 ;;
+esac
